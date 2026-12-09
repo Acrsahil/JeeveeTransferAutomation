@@ -1,9 +1,15 @@
 """
-app.py — UI for the Stock Transfer Calculator.
-All business logic lives in logic.py — edit that file to change calculations.
+main.py — UI for the Stock Transfer Calculator.
 
-Run:  python app.py
-Deps: pip install customtkinter openpyxl pandas
+Files:
+    main.py   this UI (pick the location, run, see results)
+    input.py  pulls sales + stock from the database for that location
+    logic.py  transfer calculation + output formatting
+
+No Excel uploads: choose the destination location and press Run.
+
+Run:  python main.py
+Deps: pip install -r requirements.txt
 """
 
 import customtkinter as ctk
@@ -14,7 +20,9 @@ import sys
 from tkinter import filedialog, messagebox
 from edit_outputfile import preview_output
 
-# ── Import your logic ──────────────────────────────────────────────────────
+# ── Import your logic / data source ────────────────────────────────────────
+# (use "from input import ..." so the built-in input() is not shadowed)
+from input import get_location_names, load_transfer_input
 from logic import run_transfer, format_output
 
 ctk.set_appearance_mode("dark")
@@ -41,6 +49,10 @@ C = {
 
 FONT_MONO = "Courier New"
 FONT_UI = "Segoe UI" if sys.platform == "win32" else "Helvetica Neue"
+
+DEFAULT_OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
+LOCATION_PLACEHOLDER = "Select location…"
+MONTH_CHOICES = [str(i) for i in range(1, 13)]
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -93,52 +105,6 @@ class Section(ctk.CTkFrame):
             self.divider.pack_forget()
             self.body.pack_forget()
             self.chevron.configure(text="▸")
-
-
-# ──────────────────────────────────────────────────────────────────────────
-# File Picker Row
-# ──────────────────────────────────────────────────────────────────────────
-class FileRow(ctk.CTkFrame):
-    def __init__(self, master, label: str, color: str = None, **kw):
-        super().__init__(master, fg_color=C["card2"], corner_radius=10,
-                         border_color=C["border2"], border_width=1, **kw)
-        self._path = ""
-        color = color or C["accent"]
-
-        ctk.CTkLabel(self, text=label, font=(FONT_MONO, 10, "bold"),
-                     fg_color=color, corner_radius=6,
-                     width=72, height=26, text_color=C["white"]).pack(
-            side="left", padx=(12, 10), pady=12)
-
-        self.dot = ctk.CTkLabel(self, text="○", font=(FONT_MONO, 12),
-                                text_color=C["muted"])
-        self.dot.pack(side="left", padx=(0, 6))
-
-        self.path_lbl = ctk.CTkLabel(self, text="No file selected",
-                                     text_color=C["muted"],
-                                     font=(FONT_MONO, 11), anchor="w")
-        self.path_lbl.pack(side="left", fill="x", expand=True)
-
-        ctk.CTkButton(self, text="Browse ↗", width=90, height=30,
-                      fg_color="transparent", hover_color=C["border2"],
-                      border_color=C["border2"], border_width=1,
-                      font=(FONT_MONO, 10), text_color=C["text"],
-                      command=self._browse).pack(side="right", padx=12, pady=12)
-
-    def _browse(self):
-        fp = filedialog.askopenfilename(
-            filetypes=[("Excel files", "*.xlsx *.xls")])
-        if fp:
-            self._path = fp
-            self.path_lbl.configure(
-                text=os.path.basename(fp), text_color=C["text"])
-            self.dot.configure(text="●", text_color=C["green"])
-
-    def get(self) -> str:
-        return self._path
-
-    def is_set(self) -> bool:
-        return bool(self._path)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -203,8 +169,7 @@ class App(ctk.CTk):
             row=1, column=0, padx=16, pady=12, sticky="ew")
 
         nav = [
-            ("📂  Input Files",   True),
-            ("⚙   Configuration", False),
+            ("📍  Transfer Setup", True),
             ("▶   Run",           False),
             ("📊  Results",       False),
             ("🗒   Activity Log",  False),
@@ -249,41 +214,22 @@ class App(ctk.CTk):
                      text_color=C["muted"], fg_color=C["border"],
                      corner_radius=4).pack(side="left", padx=10, pady=6)
 
-        # ── 1. Input Files ──
-        s1 = Section(scroll, "Input Files", icon="📂")
+        # ── 1. Transfer Setup ──
+        s1 = Section(scroll, "Transfer Setup", icon="📍")
         s1.grid(row=1, column=0, **P)
 
-        # Note about automatic cleaning
         note_frame = ctk.CTkFrame(s1.body, fg_color=C["bg"], corner_radius=8)
         note_frame.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(note_frame,
-                     text="ℹ️  Retail & Online sales files will be automatically cleaned (headers fixed)",
+                     text="ℹ️  Sales and stock are pulled automatically from the database — no files to upload.",
                      font=(FONT_UI, 11), text_color=C["muted"],
                      anchor="w").pack(padx=12, pady=8)
 
-        self.row_source = FileRow(s1.body, "Retail Sales", color=C["accent"])
-        self.row_source.pack(fill="x", pady=(0, 8))
-
-        # NEW: Online sales file
-        self.row_online = FileRow(s1.body, "Online Sales", color="#f59e0b")
-        self.row_online.pack(fill="x", pady=(0, 8))
-
-        self.row_d1 = FileRow(
-            s1.body, "From Stock (Samakhosi)", color="#7c3aed")
-        self.row_d1.pack(fill="x", pady=(0, 8))
-        self.row_d2 = FileRow(
-            s1.body, "To Stock (Destination)", color="#0891b2")
-        self.row_d2.pack(fill="x")
-
-        # ── 2. Configuration ──
-        s2 = Section(scroll, "Configuration", icon="⚙")
-        s2.grid(row=2, column=0, **P)
-
-        cfg = ctk.CTkFrame(s2.body, fg_color="transparent")
+        cfg = ctk.CTkFrame(s1.body, fg_color="transparent")
         cfg.pack(fill="x")
         cfg.grid_columnconfigure((0, 1), weight=1)
 
-        # From Location Name (Display only - for information)
+        # From Location (fixed)
         from_frame = ctk.CTkFrame(cfg, fg_color=C["card2"], corner_radius=10,
                                   border_color=C["border2"], border_width=1)
         from_frame.grid(row=0, column=0, padx=(0, 8), sticky="ew")
@@ -294,31 +240,62 @@ class App(ctk.CTk):
                      font=(FONT_MONO, 13), text_color=C["text"],
                      anchor="w").pack(fill="x", padx=14, pady=(0, 14))
 
-        # To Location Name
+        # To Location (dropdown)
         to_frame = ctk.CTkFrame(cfg, fg_color=C["card2"], corner_radius=10,
                                 border_color=C["border2"], border_width=1)
         to_frame.grid(row=0, column=1, padx=(8, 0), sticky="ew")
-        ctk.CTkLabel(to_frame, text="To Location Name",
+        ctk.CTkLabel(to_frame, text="To Location",
                      font=(FONT_UI, 10, "bold"),
                      text_color=C["muted"]).pack(anchor="w", padx=14, pady=(12, 4))
-        self.to_name_var = ctk.StringVar()
-        ctk.CTkEntry(to_frame, textvariable=self.to_name_var,
-                     placeholder_text="e.g. Bhaktapur",
-                     font=(FONT_MONO, 13), fg_color=C["bg"],
-                     border_color=C["border2"], text_color=C["text"],
-                     height=36).pack(fill="x", padx=14, pady=(0, 14))
+        self.to_name_var = ctk.StringVar(value=LOCATION_PLACEHOLDER)
+        ctk.CTkOptionMenu(to_frame, variable=self.to_name_var,
+                          values=get_location_names(),
+                          font=(FONT_MONO, 13), dropdown_font=(FONT_MONO, 12),
+                          fg_color=C["bg"], button_color=C["accent"],
+                          button_hover_color=C["accent_h"],
+                          text_color=C["text"], height=36,
+                          ).pack(fill="x", padx=14, pady=(0, 14))
 
-        # Output File
+        # Months of history
+        months_frame = ctk.CTkFrame(cfg, fg_color=C["card2"], corner_radius=10,
+                                    border_color=C["border2"], border_width=1)
+        months_frame.grid(row=1, column=0, padx=(0, 8), pady=(12, 0), sticky="ew")
+        ctk.CTkLabel(months_frame, text="Months of Sales History",
+                     font=(FONT_UI, 10, "bold"),
+                     text_color=C["muted"]).pack(anchor="w", padx=14, pady=(12, 4))
+        self.months_var = ctk.StringVar(value="4")
+        ctk.CTkOptionMenu(months_frame, variable=self.months_var,
+                          values=MONTH_CHOICES,
+                          font=(FONT_MONO, 13), dropdown_font=(FONT_MONO, 12),
+                          fg_color=C["bg"], button_color=C["accent"],
+                          button_hover_color=C["accent_h"],
+                          text_color=C["text"], height=36,
+                          ).pack(fill="x", padx=14, pady=(0, 14))
+
+        # Include running month
+        cur_frame = ctk.CTkFrame(cfg, fg_color=C["card2"], corner_radius=10,
+                                 border_color=C["border2"], border_width=1)
+        cur_frame.grid(row=1, column=1, padx=(8, 0), pady=(12, 0), sticky="ew")
+        ctk.CTkLabel(cur_frame, text="Running Month",
+                     font=(FONT_UI, 10, "bold"),
+                     text_color=C["muted"]).pack(anchor="w", padx=14, pady=(12, 4))
+        self.current_month_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(cur_frame, text="Include current month",
+                      variable=self.current_month_var,
+                      font=(FONT_UI, 12), text_color=C["text"],
+                      progress_color=C["accent"]).pack(anchor="w", padx=14, pady=(8, 20))
+
+        # Output folder
         out_frame = ctk.CTkFrame(cfg, fg_color=C["card2"], corner_radius=10,
                                  border_color=C["border2"], border_width=1)
-        out_frame.grid(row=1, column=0, columnspan=2,
+        out_frame.grid(row=2, column=0, columnspan=2,
                        pady=(12, 0), sticky="ew")
-        ctk.CTkLabel(out_frame, text="Output File",
+        ctk.CTkLabel(out_frame, text="Output Folder",
                      font=(FONT_UI, 10, "bold"),
                      text_color=C["muted"]).pack(anchor="w", padx=14, pady=(12, 4))
         out_row = ctk.CTkFrame(out_frame, fg_color="transparent")
         out_row.pack(fill="x", padx=14, pady=(0, 14))
-        self.out_var = ctk.StringVar(value="transfer_output.xlsx")
+        self.out_var = ctk.StringVar(value=DEFAULT_OUT_DIR)
         ctk.CTkEntry(out_row, textvariable=self.out_var,
                      font=(FONT_MONO, 11), fg_color=C["bg"],
                      border_color=C["border2"], text_color=C["text"],
@@ -328,9 +305,9 @@ class App(ctk.CTk):
                       font=(FONT_MONO, 14),
                       command=self._choose_out).pack(side="right")
 
-        # ── 3. Run ──
+        # ── 2. Run ──
         s3 = Section(scroll, "Run", icon="▶")
-        s3.grid(row=3, column=0, **P)
+        s3.grid(row=2, column=0, **P)
 
         self.run_btn = ctk.CTkButton(
             s3.body, text="  Run Transfer Calculation  →",
@@ -345,9 +322,9 @@ class App(ctk.CTk):
         self.progress.pack(fill="x", pady=(10, 0))
         self.progress.set(0)
 
-        # ── 4. Results ──
+        # ── 3. Results ──
         s4 = Section(scroll, "Results", icon="📊")
-        s4.grid(row=4, column=0, **P)
+        s4.grid(row=3, column=0, **P)
 
         stat_row = ctk.CTkFrame(s4.body, fg_color="transparent")
         stat_row.pack(fill="x")
@@ -362,9 +339,9 @@ class App(ctk.CTk):
         self.stat_skip.grid(row=0, column=2, padx=5,      sticky="ew")
         self.stat_online.grid(row=0, column=3, padx=(5, 0), sticky="ew")
 
-        # ── 5. Log ──
+        # ── 4. Log ──
         s5 = Section(scroll, "Activity Log", icon="🗒")
-        s5.grid(row=5, column=0, padx=24, pady=(8, 28), sticky="ew")
+        s5.grid(row=4, column=0, padx=24, pady=(8, 28), sticky="ew")
 
         toolbar = ctk.CTkFrame(s5.body, fg_color="transparent")
         toolbar.pack(fill="x", pady=(0, 8))
@@ -390,9 +367,7 @@ class App(ctk.CTk):
     def _choose_out(self):
         folder = filedialog.askdirectory()
         if folder:
-            name = os.path.basename(
-                self.out_var.get()) or "transfer_output.xlsx"
-            self.out_var.set(os.path.join(folder, name))
+            self.out_var.set(folder)
 
     def _log(self, msg: str):
         self.log.configure(state="normal")
@@ -424,51 +399,43 @@ class App(ctk.CTk):
                          C["green"] if ok else C["red"])
 
     def _process(self):
-        """Validate inputs, call logic.run_transfer(), update UI with results."""
+        """Validate inputs, pull data (input.py), run logic.run_transfer(), update UI."""
         try:
             # ── Validate ────────────────────────────────────────────────
             to_name = self.to_name_var.get().strip()
-            if not to_name:
-                messagebox.showerror(
-                    "Missing", "Enter a TO location name.")
+            if to_name not in get_location_names():
+                self.after(0, messagebox.showerror,
+                           "Missing", "Select a TO location from the dropdown.")
                 self.after(0, self._finish, False)
                 return
 
-            for label, row in [("Retail Sales", self.row_source),
-                               ("Online Sales", self.row_online),
-                               ("From Stock (Samakhosi)", self.row_d1),
-                               ("To Stock (Destination)", self.row_d2)]:
-                if not row.is_set():
-                    messagebox.showerror(
-                        "Missing", f"{label} file not selected.")
-                    self.after(0, self._finish, False)
-                    return
+            months = int(self.months_var.get())
+            include_current = bool(self.current_month_var.get())
+            out_dir = self.out_var.get().strip() or DEFAULT_OUT_DIR
 
             # ── Log inputs ──────────────────────────────────────────────
             self.after(0, self._log, "━" * 46)
             self.after(0, self._log, "  From Location : Samakhosi (fixed)")
             self.after(0, self._log, f"  To Location   : {to_name}")
-            self.after(
-                0, self._log, f"  Retail File   : {os.path.basename(self.row_source.get())}")
-            self.after(
-                0, self._log, f"  Online File   : {os.path.basename(self.row_online.get())}")
-            self.after(0, self._log, "  Cleaning sales files automatically...")
-            self.after(
-                0, self._log, f"  From Stock    : {os.path.basename(self.row_d1.get())}")
-            self.after(
-                0, self._log, f"  To Stock      : {os.path.basename(self.row_d2.get())}")
-            self.after(0, self._log, "  Running calculation…")
+            self.after(0, self._log,
+                       f"  History       : {months} month(s)"
+                       f"{' (incl. current month)' if include_current else ''}")
+            self.after(0, self._log, "  Pulling sales & stock from database…")
             self.after(0, self.progress.set, 0.2)
 
+            # ── Pull data (input.py) ────────────────────────────────────
+            data = load_transfer_input(to_name, months, include_current)
+            first, last = data.month_starts[0], data.month_starts[-1]
+            self.after(0, self._log,
+                       f"  Period        : {first:%B %Y} → {last:%B %Y}")
+            self.after(0, self._log, f"  Products pulled: {len(data.data)}")
+            for w in data.warnings:
+                self.after(0, self._log, f"  ⚠ {w}")
+            self.after(0, self._log, "  Running calculation…")
+            self.after(0, self.progress.set, 0.5)
+
             # ── Call logic ──────────────────────────────────────────────
-            stats = run_transfer(
-                source_path=self.row_source.get(),
-                online_path=self.row_online.get(),
-                d1_path=self.row_d1.get(),
-                d2_path=self.row_d2.get(),
-                d2_name=to_name,
-                out_path=self.out_var.get().strip() or "transfer_output.xlsx",
-            )
+            stats = run_transfer(data, out_dir=out_dir)
 
             preview_output(stats['out_path'])
             # Colours + merged Retail/Online label row (after preview_output,
@@ -519,7 +486,6 @@ if __name__ == "__main__":
     except ImportError:
         import subprocess
         subprocess.check_call(
-            [sys.executable, "-m", "pip", "install",
-             "customtkinter", "openpyxl", "pandas"])
+            [sys.executable, "-m", "pip", "install", "customtkinter"])
 
     App().mainloop()

@@ -1,10 +1,20 @@
+"""
+logic.py - transfer calculation.
+
+Data now comes from input.py (database) instead of uploaded Excel files:
+
+    from input import load_transfer_input
+    data = load_transfer_input("Baneshwor")
+    stats = run_transfer(data, out_dir="output")
+"""
+
 from filename import create_file_name
+
 import pandas as pd
 import os
 import re
 import math
 from copy import copy
-from collections import Counter
 from openpyxl import load_workbook
 from openpyxl.styles import PatternFill, Alignment, Font
 from openpyxl.utils import get_column_letter
@@ -25,49 +35,6 @@ TOPUP_SAMAKHOSI_CAP = 0.45
 ONLINE_SHARE = 0.30
 
 
-def is_data_clean(df):
-    if 'Product Name' in df.columns:
-        return True
-
-    # Check if first row looks like header (contains 'Product Name' or similar)
-    first_row = df.iloc[0].astype(str).str.lower()
-    if first_row.str.contains('product').any() or first_row.str.contains('name').any():
-        return False
-
-    return False
-
-
-def clean_source_data(source_path, out_name="final.xlsx"):
-    """
-    Cleans a sales export. The cleaned file is saved next to the source
-    file under `out_name` (so retail and online don't overwrite each other).
-    """
-    out = os.path.join(os.path.dirname(source_path), out_name)
-
-    df = pd.read_excel(source_path)
-
-    # Check if data is already clean
-    if is_data_clean(df):
-        return source_path
-
-    # Otherwise, clean the data
-    df = df.drop(1, axis=0)
-    df = df.drop(2, axis=0)
-
-    # Make first row the header
-    df.columns = df.iloc[0]
-
-    # Remove that row
-    df = df[1:].reset_index(drop=True)
-    df = df.iloc[:, :-1]
-    df.rename(columns={df.columns[0]: "Product Name"}, inplace=True)
-
-    df['Product Name'] = df['Product Name'].str.strip()
-
-    df.to_excel(out, index=False)
-    return out
-
-
 def normalize(s):
     """Lowercase, strip whitespace, collapse multiple internal spaces."""
     return re.sub(r'\s+', ' ', str(s).strip().lower())
@@ -76,123 +43,6 @@ def normalize(s):
 def strip_code(s):
     """Remove a leading [CODE] prefix like '[000GA0414X7] '."""
     return re.sub(r'^\[.*?\]\s*', '', str(s)).strip()
-
-
-def lookup(from_tab, dest_tab, name, verbose=True):
-    """
-    Matches from_tab['Product Name'] against dest_tab['Display Name']
-    using three tiers, in order:
-      1. exact string match
-      2. normalized match (case/whitespace differences)
-      3. code-stripped match (ignores the leading [CODE] on BOTH sides —
-         catches cases where the same product has a different code in
-         each sheet)
-
-    Prints a breakdown of which tier each match came from, and for
-    anything still unmatched, tries to tell you whether it's a
-    CODE MISMATCH (name text exists in dest_tab under a different code)
-    or TRULY MISSING (no similar text found at all).
-    """
-    qty = []
-    unmatched = []
-    match_method = []
-
-    dest_names = dest_tab['Display Name'].astype(str)
-    dest_norm = dest_names.apply(normalize)
-    dest_nocode_norm = dest_names.apply(lambda x: normalize(strip_code(x)))
-
-    for product in from_tab['Product Name']:
-        p = str(product)
-        p_norm = normalize(p)
-        p_nocode_norm = normalize(strip_code(p))
-
-        # Tier 1: exact
-        match = dest_tab[dest_names == p]
-        method = 'exact'
-
-        # Tier 2: normalized (case/whitespace)
-        if match.empty:
-            match = dest_tab[dest_norm == p_norm]
-            method = 'normalized'
-
-        # Tier 3: code stripped from both sides (handles code mismatches)
-        if match.empty:
-            match = dest_tab[dest_nocode_norm == p_nocode_norm]
-            method = 'code-stripped-both'
-
-        if not match.empty:
-            value = match.iloc[0]['Free To Use Quantity']
-        else:
-            value = 0
-            unmatched.append(p)
-            method = 'NONE'
-
-        qty.append(value)
-        match_method.append(method)
-
-    from_tab[name] = qty
-
-    if verbose:
-        total = len(from_tab['Product Name'])
-        print(f"[{name}] Total: {total} | Matched: {total - len(unmatched)} | Unmatched: {len(unmatched)}")
-        print(f"[{name}] Match method breakdown:", dict(Counter(match_method)))
-
-        if unmatched:
-            print(f"[{name}] --- Diagnosing {len(unmatched)} unmatched (showing first 15) ---")
-            for p in unmatched[:15]:
-                core = normalize(strip_code(p))
-                probe = core[:25] if len(core) >= 25 else core
-                close = dest_nocode_norm[dest_nocode_norm.str.contains(re.escape(probe), na=False)]
-                if len(close) > 0:
-                    print(f"  CODE MISMATCH?  {p}\n    -> closest dest match: {dest_names[close.index[0]]}")
-                else:
-                    print(f"  TRULY MISSING?  {p}")
-
-    return unmatched
-
-
-def load_and_merge_sales(retail_path, online_path):
-    """
-    Cleans both sales files and merges them on product name, giving:
-        Product Name | retail months... | online months...
-    Products that exist only in the online file are kept (retail = 0).
-    Returns (merged_df, retail_cols, online_cols).
-    """
-    retail = pd.read_excel(clean_source_data(retail_path, "final.xlsx"))
-    online = pd.read_excel(clean_source_data(online_path, "final_online.xlsx"))
-
-    r_months = [c for c in retail.columns if c != 'Product Name']
-    o_months = [c for c in online.columns if c != 'Product Name']
-
-    r_map = {c: f"{c} (retail)" for c in r_months}
-    o_map = {c: f"{c} (online)" for c in o_months}
-    retail = retail.rename(columns=r_map)
-    online = online.rename(columns=o_map)
-    r_cols, o_cols = list(r_map.values()), list(o_map.values())
-
-    for c in r_cols:
-        retail[c] = pd.to_numeric(retail[c], errors='coerce').fillna(0)
-    for c in o_cols:
-        online[c] = pd.to_numeric(online[c], errors='coerce').fillna(0)
-
-    key = lambda x: normalize(strip_code(x))
-    retail['_key'] = retail['Product Name'].apply(key)
-    online['_key'] = online['Product Name'].apply(key)
-
-    # one row per product in each file (sums duplicates)
-    retail = retail.groupby('_key', as_index=False).agg(
-        {'Product Name': 'first', **{c: 'sum' for c in r_cols}}
-    )
-    online = online.groupby('_key', as_index=False).agg(
-        {'Product Name': 'first', **{c: 'sum' for c in o_cols}}
-    ).rename(columns={'Product Name': '_online_name'})
-
-    merged = retail.merge(online, on='_key', how='outer')
-    merged['Product Name'] = merged['Product Name'].fillna(merged['_online_name'])
-    merged[r_cols + o_cols] = merged[r_cols + o_cols].fillna(0)
-    merged = merged[['Product Name'] + r_cols + o_cols].reset_index(drop=True)
-
-    return merged, r_cols, o_cols
 
 
 # ── Output colours (yellow = retail, green = online) ───────────────────────
@@ -318,25 +168,36 @@ def format_output(out_path):
     wb.save(out_path)
 
 
-def run_transfer(source_path, online_path, d1_path, d2_path, d2_name, out_path):
-    # ── Read files ──────────────────────────────────────────────────────
-    d2 = pd.read_excel(d2_path)
-    d1 = pd.read_excel(d1_path)   # sam stock
-    source, retail_cols, online_cols = load_and_merge_sales(source_path, online_path)
+def run_transfer(transfer_input, out_dir=None):
+    """
+    transfer_input : input.TransferInput (from input.load_transfer_input)
+        .data         Product Name | retail cols | online cols | samakhosi stock | <loc> stock
+        .location     destination name, e.g. "Baneshwor"
+        .retail_cols  names of the retail month columns
+        .online_cols  names of the online month columns
+    out_dir        : folder for the output file (default: current folder)
+    """
+    source = transfer_input.data.copy()
+    retail_cols = list(transfer_input.retail_cols)
+    online_cols = list(transfer_input.online_cols)
+    d2_name = transfer_input.location
+
+    # ── Stock columns ───────────────────────────────────────────────────
+    sam_col = 'samakhosi stock'
+    dest_col = f'{d2_name} stock'
+
+    source[sam_col] = pd.to_numeric(source[sam_col], errors='coerce').fillna(0)
+    # Negative stock at the destination is treated as 0
+    source[dest_col] = pd.to_numeric(source[dest_col], errors='coerce').fillna(0).clip(lower=0)
+
+    for c in retail_cols + online_cols:
+        source[c] = pd.to_numeric(source[c], errors='coerce').fillna(0)
 
     # ── Flag freebies — kept in sheet but transfer qty forced to 0 later ─
     freebies_mask = source['Product Name'].astype(str).str.contains(
         'FREEBIES', case=False, na=False
     )
     print(f"[freebies] {freebies_mask.sum()} freebie row(s) found — transfer will be set to 0.")
-
-    # ── Lookup stock quantities ─────────────────────────────────────────
-    lookup(source, d1, 'samakhosi stock')
-    lookup(source, d2, f'{d2_name} stock')
-
-    # Negative stock at the destination is treated as 0
-    dest_col = f'{d2_name} stock'
-    source[dest_col] = pd.to_numeric(source[dest_col], errors='coerce').fillna(0).clip(lower=0)
 
     # ── Medians ─────────────────────────────────────────────────────────
     source['retail median'] = source[retail_cols].median(axis=1)
@@ -445,14 +306,10 @@ def run_transfer(source_path, online_path, d1_path, d2_path, d2_name, out_path):
     print("[diagnostic] sells (median > 0) but sam stock 0 :", int(((source['retail median'] > 0) & (_sam <= 0)).sum()))
     print("[diagnostic] final transfer > 0                 :", int((source[transfer_col] > 0).sum()))
 
-    # Output file lives in the same folder as the retail source file.
-    # Only the generated filename is used.
-    out_filename = create_file_name(d2_name)
-
-    out_path = os.path.join(
-        os.path.dirname(source_path),
-        out_filename
-    )
+    # Output file name comes from filename.create_file_name, saved in out_dir.
+    out_dir = out_dir or os.getcwd()
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, create_file_name(d2_name))
 
     # 'max month qty' and the two median columns are only used internally,
     # so they are dropped from the file.
@@ -465,7 +322,7 @@ def run_transfer(source_path, online_path, d1_path, d2_path, d2_name, out_path):
     out_df.to_excel(out_path, index=False)
 
     # NOTE: colours + the merged "Retail" / "Online" row are applied later by
-    # format_output(out_path), called from app.py after preview_output.
+    # format_output(out_path), called from main.py after preview_output.
 
     # ── Return stats for the UI ─────────────────────────────────────────
     non_zero = sum(1 for v in source[transfer_col] if v > 0)
