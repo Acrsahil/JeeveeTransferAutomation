@@ -10,17 +10,9 @@ Data source for the transfer tool. Pulls everything straight from the database
   * online sales  = online (sale order) sales
   * Samakhosi     = free stock in the main warehouse (WH/Stock)
   * <Location>    = free stock at the chosen location (the transfer destination)
-  * Product Name  = same name Odoo shows ("[code] name (variant)"), cleaned: invisible
-                    characters removed, line breaks / tabs / NBSP -> one space
-
-Sales are cached DAY BY DAY in a local SQLite file (sales_cache.db, next to
-this script):
-  * the cache remembers which days it already has (per source: each location's
-    retail sales + online sales) and only loads the missing days
-  * only finished days (up to yesterday) are cached; today is read live
-  * stock is always read live (it changes all the time)
-  * python input.py --update-cache   fills the cache for ALL locations + online
-  * python input.py --rebuild-cache  throws the cache away and loads again
+  * Product Name  = same name Odoo shows ("[code] name (variant)")
+  * On-demand products are always excluded: flagged is_ondemand_product, or on any
+    order with an ondemand_ref (nothing is transferred or listed for them).
 
 Used by main.py / logic.py:
     from input import get_location_names, load_transfer_input
@@ -32,23 +24,17 @@ Stand-alone check (writes the data to Excel so you can compare numbers):
     python input.py                       # asks which location
     python input.py --location Baneshwor
     python input.py --location Pokhara --months 4 --exclude-current-month
-    python input.py --update-cache        # all locations + online
-    python input.py --rebuild-cache --location Baneshwor
 """
 
 import argparse
 import os
-import re
-import sqlite3
 import sys
-import time
-import unicodedata
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date
 
 import pandas as pd
 from dateutil.relativedelta import relativedelta
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -86,60 +72,29 @@ SAM_STOCK_FILL = "5B9BD5"
 BRANCH_STOCK_FILL = "F4B183"
 STOCK_LABEL_FILL = "D9D9D9"
 
-# ── Cache settings ─────────────────────────────────────────────────────────
-CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sales_cache.db")
-NAME_REFRESH_DAYS = 30  # a cached product name older than this is fetched again
-INCLUDE_TODAY = True  # today's unfinished sales are read live (never cached)
-NAME_CHUNK = 2000  # product ids per name query
-STOCK_CHUNK = 5000  # product ids per stock query
-
-# NOTE: no literal % in these queries on purpose (all LIKE patterns are passed
-# as parameters), so they are safe with pd.read_sql(..., params=...).
-
-# Daily sales: one row per product per LOCAL day. %(start)s inclusive, %(end)s exclusive.
-RETAIL_DAILY_QUERY = r"""
-SELECT
-    pol.product_id,
-    ((po.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s)::date AS day,
-    SUM(pol.qty) AS qty
-FROM pos_order_line pol
-JOIN pos_order po   ON po.id = pol.order_id
-JOIN pos_session ps ON ps.id = po.session_id
-JOIN pos_config pc  ON pc.id = ps.config_id
-WHERE po.state IN ('paid', 'done', 'invoiced')
-  AND pol.qty > 0
-  AND pc.name ILIKE ANY (%(pos_patterns)s)
-  AND pc.name IS DISTINCT FROM 'Jeevee Test'
-  AND po.date_order >= %(start)s::timestamp - INTERVAL '1 day'
-  AND po.date_order <  %(end)s::timestamp   + INTERVAL '1 day'
-  AND (po.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s >= %(start)s
-  AND (po.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s <  %(end)s
-GROUP BY 1, 2;
+# On-demand products - ALWAYS excluded everywhere (transfer data and Samakhosi stock).
+# A product counts as on-demand if it is flagged is_ondemand_product, OR it appears
+# on any order that has an ondemand_ref. Used here and in samakhosi_stock.py.
+# Defines CTE  ondemand_products(product_id).  No trailing comma.
+ONDEMAND_CTE = r"""
+ondemand_products AS (
+    SELECT pp.id AS product_id
+    FROM product_product pp
+    WHERE pp.is_ondemand_product
+    UNION
+    SELECT sol.product_id
+    FROM sale_order_line sol
+    JOIN sale_order so ON so.id = sol.order_id
+    WHERE so.ondemand_ref IS NOT NULL
+      AND sol.product_id IS NOT NULL
+)
 """
 
-ONLINE_DAILY_QUERY = r"""
-SELECT
-    sol.product_id,
-    ((so.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s)::date AS day,
-    SUM(sol.product_uom_qty) AS qty
-FROM sale_order_line sol
-JOIN sale_order so ON so.id = sol.order_id
-WHERE so.state IN ('sale', 'done')
-  AND sol.product_uom_qty > 0
-  AND (NOT %(exclude_quickee)s OR COALESCE(so.is_quickee_order, FALSE) = FALSE)
-  AND so.date_order >= %(start)s::timestamp - INTERVAL '1 day'
-  AND so.date_order <  %(end)s::timestamp   + INTERVAL '1 day'
-  AND (so.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s >= %(start)s
-  AND (so.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s <  %(end)s
-GROUP BY 1, 2;
-"""
-
-# Odoo-exact product name for a list of product ids (%(ids)s)
-NAME_QUERY = r"""
-WITH scoped AS (
-    SELECT UNNEST(%(ids)s::int[]) AS product_id
-),
-
+# Shared Odoo-exact product-name SQL (used here and in samakhosi_stock.py).
+# Needs a CTE called  scoped(product_id)  defined before it (the caller decides which
+# products are in scope); produces
+# product_name_parsed(product_id, full_product_name).  No trailing comma.
+NAME_CTES = r"""
 -- ===================== ODOO-EXACT PRODUCT NAME =====================
 name_base AS (
     SELECT
@@ -149,9 +104,6 @@ name_base AS (
     FROM product_product pp
     JOIN scoped sc ON sc.product_id = pp.id
     JOIN product_template pt ON pt.id = pp.product_tmpl_id
-    WHERE pt.type = 'product'
-      AND pp.active = TRUE      -- exclude archived variants
-      AND pt.active = TRUE      -- exclude archived products
 ),
 
 -- ptavs of each product, minus no_variant attributes
@@ -227,53 +179,102 @@ product_name_parsed AS (
     FROM name_base nb
     LEFT JOIN variant_names vn
         ON vn.product_id = nb.product_id
-),
+)
+"""
 
--- Clean the name so no invisible characters reach the Excel file:
---   zero-width + direction marks, soft hyphen, BOM          -> removed
---   newline, tab, CR, other control chars, NBSP, odd spaces -> single space
---   then repeated spaces are collapsed and the ends trimmed
-product_name_clean AS (
+# NOTE: no literal % in this query on purpose (all LIKE patterns are passed
+# as parameters), so it is safe with pd.read_sql(..., params=...).
+QUERY = (
+    r"""
+WITH retail_sales AS (
     SELECT
-        pnp.product_id,
-        BTRIM(
-            REGEXP_REPLACE(
-                REGEXP_REPLACE(
-                    pnp.full_product_name,
-                    '[\xad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]', '', 'g'
-                ),
-                '[\x01-\x20\x7f-\x9f\xa0\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+', ' ', 'g'
-            )
-        ) AS full_product_name
-    FROM product_name_parsed pnp
+        pol.product_id,
+        'retail'::text AS source,
+        DATE_TRUNC('month', (po.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s)::date AS month_start,
+        SUM(pol.qty) AS qty
+    FROM pos_order_line pol
+    JOIN pos_order po   ON po.id = pol.order_id
+    JOIN pos_session ps ON ps.id = po.session_id
+    JOIN pos_config pc  ON pc.id = ps.config_id
+    WHERE po.state IN ('paid', 'done', 'invoiced')
+      AND pol.qty > 0
+      AND pc.name ILIKE ANY (%(pos_patterns)s)
+      AND pc.name IS DISTINCT FROM 'Jeevee Test'
+      AND po.date_order >= %(start)s::timestamp - INTERVAL '1 day'
+      AND po.date_order <  %(end)s::timestamp   + INTERVAL '1 day'
+      AND (po.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s >= %(start)s
+      AND (po.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s <  %(end)s
+    GROUP BY 1, 3
+),
+online_sales AS (
+    SELECT
+        sol.product_id,
+        'online'::text AS source,
+        DATE_TRUNC('month', (so.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s)::date AS month_start,
+        SUM(sol.product_uom_qty) AS qty
+    FROM sale_order_line sol
+    JOIN sale_order so ON so.id = sol.order_id
+    WHERE so.state IN ('sale', 'done')
+      AND sol.product_uom_qty > 0
+      AND (NOT %(exclude_quickee)s OR COALESCE(so.is_quickee_order, FALSE) = FALSE)
+      AND so.date_order >= %(start)s::timestamp - INTERVAL '1 day'
+      AND so.date_order <  %(end)s::timestamp   + INTERVAL '1 day'
+      AND (so.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s >= %(start)s
+      AND (so.date_order AT TIME ZONE 'UTC') AT TIME ZONE %(tz)s <  %(end)s
+    GROUP BY 1, 3
+),
+sales AS (
+    SELECT * FROM retail_sales
+    UNION ALL
+    SELECT * FROM online_sales
+),
+"""
+    + ONDEMAND_CTE
+    + r""",
+-- On-demand products are always left out (no transfer rows, no stock)
+scoped AS (
+    SELECT DISTINCT s.product_id
+    FROM sales s
+    JOIN product_product pp  ON pp.id = s.product_id
+    JOIN product_template pt ON pt.id = pp.product_tmpl_id
+    WHERE pt.type = 'product'                       -- transfers are for storable products only
+      AND NOT EXISTS (
+        SELECT 1 FROM ondemand_products od WHERE od.product_id = s.product_id
+    )
+),
+"""
+    + NAME_CTES
+    + r"""
+,
+
+-- free stock = quantity - reserved (same as "Free To Use Quantity")
+stock AS (
+    SELECT
+        sq.product_id,
+        SUM(CASE WHEN sl.complete_name LIKE %(sam_pattern)s
+                 THEN sq.quantity - sq.reserved_quantity ELSE 0 END) AS sam_stock,
+        SUM(CASE WHEN sl.complete_name ILIKE ANY (%(stock_patterns)s)
+                 THEN sq.quantity - sq.reserved_quantity ELSE 0 END) AS branch_stock
+    FROM stock_quant sq
+    JOIN scoped sc ON sc.product_id = sq.product_id
+    JOIN stock_location sl ON sl.id = sq.location_id AND sl.usage = 'internal'
+    GROUP BY sq.product_id
 )
 
-SELECT product_id, full_product_name FROM product_name_clean;
-"""
-
-# free stock = quantity - reserved (same as "Free To Use Quantity"); always live
-STOCK_QUERY = r"""
 SELECT
-    sq.product_id,
-    SUM(CASE WHEN sl.complete_name LIKE %(sam_pattern)s
-             THEN sq.quantity - sq.reserved_quantity ELSE 0 END) AS sam_stock,
-    SUM(CASE WHEN sl.complete_name ILIKE ANY (%(stock_patterns)s)
-             THEN sq.quantity - sq.reserved_quantity ELSE 0 END) AS branch_stock
-FROM stock_quant sq
-JOIN stock_location sl ON sl.id = sq.location_id AND sl.usage = 'internal'
-WHERE sq.product_id = ANY(%(ids)s)
-GROUP BY sq.product_id;
+    s.product_id,
+    pnp.full_product_name AS product_name,
+    COALESCE(st.sam_stock, 0)    AS sam_stock,
+    COALESCE(st.branch_stock, 0) AS branch_stock,
+    s.source,
+    s.month_start,
+    s.qty
+FROM sales s
+JOIN product_name_parsed pnp ON pnp.product_id = s.product_id
+LEFT JOIN stock st ON st.product_id = s.product_id
+ORDER BY s.product_id, s.source, s.month_start;
 """
-
-
-def local_today():
-    """Today's date in TIMEZONE (falls back to the computer's date)."""
-    try:
-        from zoneinfo import ZoneInfo
-
-        return datetime.now(ZoneInfo(TIMEZONE)).date()
-    except Exception:
-        return date.today()
+)
 
 
 # ── Input ──────────────────────────────────────────────────────────────────
@@ -303,11 +304,29 @@ def choose_location(arg=None):
 
 def get_month_starts(months=DEFAULT_MONTHS, include_current=True, today=None):
     """First day of each month in the window, oldest first."""
-    today = today or local_today()
+    today = today or date.today()
     last = today.replace(day=1)
     if not include_current:
         last = last - relativedelta(months=1)
     return [last - relativedelta(months=i) for i in reversed(range(months))]
+
+
+# ── Data ───────────────────────────────────────────────────────────────────
+def fetch_data(conn, location, month_starts):
+    cfg = LOCATIONS[location]
+    params = {
+        "tz": TIMEZONE,
+        "start": month_starts[0],
+        "end": month_starts[-1] + relativedelta(months=1),  # exclusive
+        "pos_patterns": cfg["pos"],
+        "stock_patterns": cfg["stock"],
+        "sam_pattern": SAM_STOCK_PATTERN,
+        "exclude_quickee": ONLINE_EXCLUDE_QUICKEE,
+    }
+    df = pd.read_sql(QUERY, conn, params=params)
+    for col in ("sam_stock", "branch_stock", "qty"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(float)
+    return df
 
 
 def build_wide(df, month_starts):
@@ -315,8 +334,8 @@ def build_wide(df, month_starts):
     keys = [d.strftime("%Y-%m") for d in month_starts]
     cols = (
         ["product_name"]
-        + [f"o_{k}" for k in keys]
         + [f"r_{k}" for k in keys]
+        + [f"o_{k}" for k in keys]
         + ["sam_stock", "branch_stock"]
     )
     if df.empty:
@@ -362,16 +381,16 @@ def _fill(hex_color):
 def write_excel(wide, month_starts, location, out_path):
     """
     Same layout as the transfer sheet:
-      row 1  : ONLINE SALES | RETAIL SALES | STOCK   (merged, coloured)
-      row 2  : Product Name | online months | retail months | Samakhosi | <Location>
+      row 1  : RETAIL SALES | ONLINE SALES | STOCK   (merged, coloured)
+      row 2  : Product Name | months | months | Samakhosi | <Location>
       row 3+ : data
     """
     n = len(month_starts)
     keys = [d.strftime("%Y-%m") for d in month_starts]
     labels = [d.strftime("%B %Y") for d in month_starts]
 
-    o_first, o_last = 2, 1 + n  # online on the left
-    r_first, r_last = 2 + n, 1 + 2 * n  # retail on the right
+    r_first, r_last = 2, 1 + n
+    o_first, o_last = 2 + n, 1 + 2 * n
     s_first, s_last = 2 + 2 * n, 3 + 2 * n  # Samakhosi, <Location>
     last_col = s_last
 
@@ -394,8 +413,8 @@ def write_excel(wide, month_starts, location, out_path):
         for c in range(first, last + 1):
             ws.cell(row=1, column=c).fill = _fill(color)
 
-    label(o_first, o_last, "ONLINE SALES", ONLINE_FILL)
     label(r_first, r_last, "RETAIL SALES", RETAIL_FILL)
+    label(o_first, o_last, "ONLINE SALES", ONLINE_FILL)
     label(s_first, s_last, "STOCK", STOCK_LABEL_FILL)
 
     r_keys = [f"r_{k}" for k in keys]
@@ -439,362 +458,8 @@ def get_location_names():
     return list(LOCATIONS)
 
 
-# ── Retry on temporary database errors ────────────────────────────────────
-# A read replica can cancel a running query ("canceling statement due to
-# conflict with recovery"), or the connection can drop for a moment. These
-# errors are temporary, so the query is simply run again on a fresh connection.
-MAX_RETRIES = 5  # extra attempts after the first one
-RETRY_WAIT = 3  # seconds; grows each time (3, 6, 9, ...)
-
-# PostgreSQL error codes that are worth retrying
-_RETRY_PGCODES = {
-    "40001",  # serialization failure / conflict with recovery
-    "40P01",  # deadlock detected
-    "57014",  # query canceled
-    "57P01",
-    "57P02",
-    "57P03",  # admin shutdown / crash / cannot connect now
-    "08000",
-    "08001",
-    "08003",
-    "08004",
-    "08006",
-    "08007",  # connection problems
-}
-_RETRY_TEXT = (
-    "conflict with recovery",
-    "recovery is in progress",
-    "terminating connection",
-    "server closed the connection",
-    "connection already closed",
-    "connection reset",
-    "could not connect",
-    "timeout expired",
-    "canceling statement",
-    "the database system is",
-)
-
-
-def _is_retryable(exc):
-    """True if the error (or anything it was raised from) is a temporary DB error."""
-    seen = set()
-    while exc is not None and id(exc) not in seen:
-        seen.add(id(exc))
-        if getattr(exc, "pgcode", None) in _RETRY_PGCODES:
-            return True
-        if type(exc).__name__ in (
-            "OperationalError",
-            "InterfaceError",
-            "SerializationFailure",
-            "QueryCanceled",
-        ):
-            return True
-        text = str(exc).lower()
-        if any(t in text for t in _RETRY_TEXT):
-            return True
-        exc = exc.__cause__ or exc.__context__
-    return False
-
-
-def _query_df(sql, params):
-    """One attempt: fresh connection -> run query -> close -> DataFrame."""
-    conn = db_connect()
-    try:
-        # No long-lived transaction / snapshot: far fewer recovery conflicts
-        # on a read replica. (Ignored if the driver does not support it.)
-        try:
-            conn.set_session(readonly=True, autocommit=True)
-        except Exception:
-            pass
-        return pd.read_sql(sql, conn, params=params)
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-
-def _run_with_retry(func):
-    for attempt in range(MAX_RETRIES + 1):
-        try:
-            return func()
-        except Exception as e:
-            if attempt >= MAX_RETRIES or not _is_retryable(e):
-                raise
-            wait = RETRY_WAIT * (attempt + 1)
-            console.print(
-                f"[yellow]Temporary database error ({type(e).__name__}) - "
-                f"retrying in {wait}s (attempt {attempt + 2} of {MAX_RETRIES + 1})...[/yellow]"
-            )
-            time.sleep(wait)
-
-
-def _db(sql, params):
-    """Run a query with automatic retry on temporary database errors."""
-    return _run_with_retry(lambda: _query_df(sql, params))
-
-
-# ── Cache: SQLite, day by day ──────────────────────────────────────────────
-# daily_sales : one row per source / location / day / product (finished days only)
-# coverage    : which days are already stored for each source / location, as ONE
-#               continuous range (covered_from .. covered_to). A day with no sales
-#               is still "covered", so it is never asked for again.
-# products    : product names (name NULL = not shown in this report, e.g. archived)
-def _cache_connect():
-    cc = sqlite3.connect(CACHE_PATH)
-    cc.executescript("""
-        CREATE TABLE IF NOT EXISTS daily_sales (
-            source TEXT NOT NULL, loc TEXT NOT NULL, day TEXT NOT NULL,
-            product_id INTEGER NOT NULL, qty REAL NOT NULL,
-            PRIMARY KEY (source, loc, day, product_id)
-        ) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS coverage (
-            source TEXT NOT NULL, loc TEXT NOT NULL,
-            covered_from TEXT NOT NULL, covered_to TEXT NOT NULL, sig TEXT NOT NULL,
-            PRIMARY KEY (source, loc)
-        );
-        CREATE TABLE IF NOT EXISTS products (
-            product_id INTEGER PRIMARY KEY, name TEXT, updated_at TEXT NOT NULL
-        );
-    """)
-    return cc
-
-
-def clear_cache():
-    """Delete the cache file (the next run loads everything again)."""
-    if os.path.exists(CACHE_PATH):
-        os.remove(CACHE_PATH)
-        console.print(f"[yellow]Cache cleared: {CACHE_PATH}[/yellow]")
-
-
-def _source_spec(source, location):
-    """-> (sql, extra params, cache 'loc' key, signature of the settings used)."""
-    if source == "retail":
-        pos = LOCATIONS[location]["pos"]
-        return (
-            RETAIL_DAILY_QUERY,
-            {"pos_patterns": pos},
-            location,
-            f"{TIMEZONE}|{'|'.join(pos)}",
-        )
-    return (
-        ONLINE_DAILY_QUERY,
-        {"exclude_quickee": ONLINE_EXCLUDE_QUICKEE},
-        "",
-        f"{TIMEZONE}|quickee={ONLINE_EXCLUDE_QUICKEE}",
-    )
-
-
-def _fetch_days(sql, extra, start, end):
-    """Daily sales from the database for start..end (both inclusive)."""
-    params = {"tz": TIMEZONE, "start": start, "end": end + timedelta(days=1), **extra}
-    df = _db(sql, params)
-    df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0).astype(float)
-    df["product_id"] = df["product_id"].astype(int)
-    df["day"] = pd.to_datetime(df["day"]).dt.date
-    return df
-
-
-def _month_chunks(start, end):
-    """Split start..end into pieces that do not cross a month end."""
-    out, cur = [], start
-    while cur <= end:
-        nxt = cur.replace(day=1) + relativedelta(months=1)
-        out.append((cur, min(end, nxt - timedelta(days=1))))
-        cur = nxt
-    return out
-
-
-def _sync_source(cc, source, location, win_start, win_end):
-    """
-    Make sure win_start..win_end (finished days) are in the cache for one source.
-    Looks at the dates already stored and loads ONLY the missing ones.
-    """
-    sql, extra, loc, sig = _source_spec(source, location)
-    label = f"{source} ({location})" if source == "retail" else source
-
-    def wipe():
-        cc.execute("DELETE FROM daily_sales WHERE source=? AND loc=?", (source, loc))
-        cc.execute("DELETE FROM coverage WHERE source=? AND loc=?", (source, loc))
-        cc.commit()
-
-    row = cc.execute(
-        "SELECT covered_from, covered_to, sig FROM coverage WHERE source=? AND loc=?",
-        (source, loc),
-    ).fetchone()
-    if row and row[2] != sig:
-        console.print(
-            f"[yellow]{label}: settings changed - cache for it rebuilt.[/yellow]"
-        )
-        wipe()
-        row = None
-    if row:
-        cf, ct = date.fromisoformat(row[0]), date.fromisoformat(row[1])
-        if ct < win_start - timedelta(days=1) or cf > win_end + timedelta(days=1):
-            wipe()
-            row = None  # stored days are far away: start over
-
-    if row is None:
-        tasks = _month_chunks(win_start, win_end)
-    else:
-        tasks = []
-        if win_start < cf:  # older days missing
-            tasks += list(reversed(_month_chunks(win_start, cf - timedelta(days=1))))
-        if win_end > ct:  # newer days missing
-            tasks += _month_chunks(ct + timedelta(days=1), win_end)
-
-    if not tasks:
-        console.print(
-            f"[green]{label}: already cached up to {ct:%d %b %Y} - nothing to load.[/green]"
-        )
-        return
-
-    for s, e in tasks:
-        console.print(f"[cyan]{label}: loading {s:%d %b %Y} -> {e:%d %b %Y}...[/cyan]")
-        df = _fetch_days(sql, extra, s, e)
-        cc.execute(
-            "DELETE FROM daily_sales WHERE source=? AND loc=? AND day BETWEEN ? AND ?",
-            (source, loc, s.isoformat(), e.isoformat()),
-        )
-        cc.executemany(
-            "INSERT OR REPLACE INTO daily_sales (source, loc, day, product_id, qty) VALUES (?,?,?,?,?)",
-            [
-                (source, loc, d.isoformat(), int(p), float(q))
-                for p, d, q in zip(df["product_id"], df["day"], df["qty"])
-            ],
-        )
-        cur = cc.execute(
-            "SELECT covered_from, covered_to FROM coverage WHERE source=? AND loc=?",
-            (source, loc),
-        ).fetchone()
-        if cur is None:
-            cc.execute(
-                "INSERT INTO coverage VALUES (?,?,?,?,?)",
-                (source, loc, s.isoformat(), e.isoformat(), sig),
-            )
-        else:
-            cc.execute(
-                "UPDATE coverage SET covered_from=?, covered_to=? WHERE source=? AND loc=?",
-                (min(cur[0], s.isoformat()), max(cur[1], e.isoformat()), source, loc),
-            )
-        cc.commit()  # progress is kept even if a later piece fails
-
-
-def _read_window(cc, location, start, end):
-    """Cached sales of the window, summed per product / source / month."""
-    df = pd.read_sql_query(
-        """
-        SELECT product_id, source, substr(day, 1, 7) || '-01' AS month_start, SUM(qty) AS qty
-        FROM daily_sales
-        WHERE day BETWEEN ? AND ?
-          AND ((source = 'retail' AND loc = ?) OR (source = 'online' AND loc = ''))
-        GROUP BY product_id, source, month_start
-        """,
-        cc,
-        params=(start.isoformat(), end.isoformat(), location),
-    )
-    df["month_start"] = pd.to_datetime(df["month_start"]).dt.date
-    return df
-
-
-def _load_today(location, today):
-    """Today's (unfinished) sales, straight from the database. Not cached."""
-    parts = []
-    for source in ("retail", "online"):
-        sql, extra, _, _ = _source_spec(source, location)
-        d = _fetch_days(sql, extra, today, today)
-        d["source"] = source
-        parts.append(d)
-    df = pd.concat(parts, ignore_index=True)
-    df["month_start"] = today.replace(day=1)
-    return df[["product_id", "source", "month_start", "qty"]]
-
-
-def _get_names(cc, ids):
-    """product_id -> name. Missing / old names are fetched, the rest come from the cache."""
-    now = datetime.now()
-    cutoff = (now - timedelta(days=NAME_REFRESH_DAYS)).isoformat()
-    names = {
-        pid: nm
-        for pid, nm in cc.execute(
-            "SELECT product_id, name FROM products WHERE updated_at >= ?", (cutoff,)
-        )
-    }
-    missing = [i for i in ids if i not in names]
-    if missing:
-        console.print(
-            f"[cyan]Product names: loading {len(missing)} new / old name(s)...[/cyan]"
-        )
-    for k in range(0, len(missing), NAME_CHUNK):
-        chunk = missing[k : k + NAME_CHUNK]
-        df = _db(NAME_QUERY, {"ids": chunk})
-        found = dict(zip(df["product_id"].astype(int), df["full_product_name"]))
-        stamp = now.isoformat()
-        cc.executemany(
-            "INSERT OR REPLACE INTO products (product_id, name, updated_at) VALUES (?,?,?)",
-            [(i, found.get(i), stamp) for i in chunk],
-        )
-        cc.commit()
-        for i in chunk:
-            names[i] = found.get(i)
-    return names
-
-
-def _get_stock(location, ids):
-    """Free stock (main warehouse + chosen location), always live."""
-    cfg = LOCATIONS[location]
-    parts = []
-    for k in range(0, len(ids), STOCK_CHUNK):
-        chunk = ids[k : k + STOCK_CHUNK]
-        parts.append(
-            _db(
-                STOCK_QUERY,
-                {
-                    "ids": chunk,
-                    "sam_pattern": SAM_STOCK_PATTERN,
-                    "stock_patterns": cfg["stock"],
-                },
-            )
-        )
-    if not parts:
-        return pd.DataFrame(columns=["product_id", "sam_stock", "branch_stock"])
-    st = pd.concat(parts, ignore_index=True)
-    st["product_id"] = st["product_id"].astype(int)
-    for c in ("sam_stock", "branch_stock"):
-        st[c] = pd.to_numeric(st[c], errors="coerce").fillna(0).astype(float)
-    return st
-
-
-def _window(month_starts, today):
-    """-> (first day, last FINISHED day, whether today is inside the window)."""
-    win_start = month_starts[0]
-    win_end = month_starts[-1] + relativedelta(months=1) - timedelta(days=1)
-    complete_end = min(win_end, today - timedelta(days=1))
-    today_in = INCLUDE_TODAY and win_start <= today <= win_end
-    return win_start, complete_end, today_in
-
-
-def update_cache(months=DEFAULT_MONTHS, include_current=True, locations=None):
-    """Fill / extend the cache for online sales + every location's retail sales."""
-    month_starts = get_month_starts(months, include_current)
-    win_start, complete_end, _ = _window(month_starts, local_today())
-    if complete_end < win_start:
-        console.print("Nothing to cache yet for this window.")
-        return
-    cc = _cache_connect()
-    try:
-        _sync_source(cc, "online", next(iter(LOCATIONS)), win_start, complete_end)
-        for loc in locations or LOCATIONS:
-            _sync_source(cc, "retail", loc, win_start, complete_end)
-    finally:
-        cc.close()
-
-
 def pull_wide(location, months=DEFAULT_MONTHS, include_current=True):
-    """
-    Cached daily sales + live stock -> (wide_df, month_starts).
-    Only the days missing from the cache are loaded from the database.
-    """
+    """Connect, run the query, return (wide_df, month_starts). Connection is always closed."""
     if location not in LOCATIONS:
         raise ValueError(
             f"Unknown location '{location}'. Choose from: {', '.join(LOCATIONS)}"
@@ -803,41 +468,12 @@ def pull_wide(location, months=DEFAULT_MONTHS, include_current=True):
         raise ValueError("Months must be at least 1.")
 
     month_starts = get_month_starts(months, include_current=include_current)
-    today = local_today()
-    win_start, complete_end, today_in = _window(month_starts, today)
 
-    cc = _cache_connect()
+    conn = db_connect()
     try:
-        if complete_end >= win_start:
-            for source in ("online", "retail"):
-                _sync_source(cc, source, location, win_start, complete_end)
-            sales = _read_window(cc, location, win_start, complete_end)
-        else:
-            sales = pd.DataFrame(columns=["product_id", "source", "month_start", "qty"])
-
-        if today_in:
-            sales = pd.concat([sales, _load_today(location, today)], ignore_index=True)
-            sales = sales.groupby(
-                ["product_id", "source", "month_start"], as_index=False
-            )["qty"].sum()
-
-        if sales.empty:
-            return build_wide(pd.DataFrame(), month_starts), month_starts
-
-        ids = sorted({int(i) for i in sales["product_id"]})
-        names = _get_names(cc, ids)
+        df = fetch_data(conn, location, month_starts)
     finally:
-        cc.close()
-
-    sales["product_name"] = sales["product_id"].map(names)
-    sales = sales[sales["product_name"].notna()]  # archived / non-stock products
-    if sales.empty:
-        return build_wide(pd.DataFrame(), month_starts), month_starts
-
-    stock = _get_stock(location, sorted({int(i) for i in sales["product_id"]}))
-    df = sales.merge(stock, on="product_id", how="left")
-    df[["sam_stock", "branch_stock"]] = df[["sam_stock", "branch_stock"]].fillna(0.0)
-    df["qty"] = df["qty"].astype(float)
+        conn.close()
 
     return build_wide(df, month_starts), month_starts
 
@@ -868,132 +504,13 @@ def to_transfer_frame(wide, month_starts, location):
     o_cols = [f"{lab} (online)" for lab in labels]
 
     data = pd.DataFrame({"Product Name": wide["product_name"].astype(str).values})
-    for k, col in zip(keys, o_cols):  # online first (left)
-        data[col] = _whole_numbers_as_int(wide[f"o_{k}"]).values
-    for k, col in zip(keys, r_cols):  # retail after it (right)
+    for k, col in zip(keys, r_cols):
         data[col] = _whole_numbers_as_int(wide[f"r_{k}"]).values
+    for k, col in zip(keys, o_cols):
+        data[col] = _whole_numbers_as_int(wide[f"o_{k}"]).values
     data["samakhosi stock"] = _whole_numbers_as_int(wide["sam_stock"]).values
     data[f"{location} stock"] = _whole_numbers_as_int(wide["branch_stock"]).values
     return data, r_cols, o_cols
-
-
-# ── Previous transfers: reduce Samakhosi stock ─────────────────────────────
-# Used when a second transfer is made right after a first one that has not been
-# booked in Odoo yet. The quantities in the earlier transfer file(s) are taken
-# off the Samakhosi stock before the new transfer is calculated.
-_ESC_RE = re.compile(
-    r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([nrt]))"
-)
-_ESC_SIMPLE = {"n": "\n", "r": "\r", "t": "\t"}
-
-
-def match_key(name):
-    """Same key for the same product name, even if one copy has invisible
-    characters / extra spaces / different case (or their escaped text)."""
-    s = str(name)
-    s = _ESC_RE.sub(
-        lambda m: _ESC_SIMPLE[m.group(4)]
-        if m.group(4)
-        else chr(int(m.group(1) or m.group(2) or m.group(3), 16)),
-        s,
-    )
-    s = unicodedata.normalize("NFKC", s)
-    s = "".join(
-        " "
-        if unicodedata.category(c) == "Cc"
-        else ""
-        if unicodedata.category(c) == "Cf"
-        else c
-        for c in s
-    )
-    return re.sub(r"\s+", " ", s).strip().casefold()
-
-
-def read_previous_transfer(path):
-    """
-    Read one earlier transfer file (the Excel this tool produced).
-    Returns ({match_key: total transfer qty}, {match_key: product name}).
-    Finds the 'Product Name' header row and the '<Location> Transfer' column by
-    their titles, so it works with or without the coloured label row on top.
-    """
-    wb = load_workbook(path, data_only=True, read_only=True)
-    try:
-        rows = list(wb.active.iter_rows(values_only=True))
-    finally:
-        wb.close()
-
-    header_row = name_col = t_col = None
-    for i, row in enumerate(rows[:10]):
-        cells = [str(c).strip().lower() if c is not None else "" for c in row]
-        if "product name" in cells:
-            tcols = [j for j, c in enumerate(cells) if c.endswith("transfer")]
-            if tcols:
-                header_row, name_col, t_col = i, cells.index("product name"), tcols[-1]
-                break
-    if header_row is None:
-        raise ValueError(
-            f"'{os.path.basename(path)}' does not look like a transfer file "
-            f"(it needs a 'Product Name' column and a '<Location> Transfer' column)."
-        )
-
-    totals, names = {}, {}
-    for row in rows[header_row + 1 :]:
-        if name_col >= len(row) or t_col >= len(row) or row[name_col] is None:
-            continue
-        qty = pd.to_numeric(row[t_col], errors="coerce")
-        if pd.isna(qty) or qty <= 0:
-            continue
-        key = match_key(row[name_col])
-        totals[key] = totals.get(key, 0.0) + float(qty)
-        names.setdefault(key, str(row[name_col]))
-    return totals, names
-
-
-def apply_previous_transfers(transfer_input, paths):
-    """
-    Take the transfer quantities of the given earlier transfer file(s) off the
-    'samakhosi stock' column (never below 0). Changes transfer_input.data in place.
-    Returns a summary dict for the log.
-    """
-    df = transfer_input.data
-    sam = "samakhosi stock"
-
-    totals, names, files = {}, {}, []
-    for p in paths:
-        t, n = read_previous_transfer(p)
-        files.append((os.path.basename(p), len(t), sum(t.values())))
-        for k, q in t.items():
-            totals[k] = totals.get(k, 0.0) + q
-        for k, nm in n.items():
-            names.setdefault(k, nm)
-
-    stock = pd.to_numeric(df[sam], errors="coerce").fillna(0).astype(float)
-    new_stock = stock.copy()
-    remaining = dict(totals)
-    matched = clipped = 0
-    units_reduced = 0.0
-    for idx, name in df["Product Name"].items():
-        q = remaining.pop(match_key(name), None)  # each product reduced once
-        if q is None:
-            continue
-        matched += 1
-        after = max(stock[idx] - q, 0.0)
-        if stock[idx] - q < 0:
-            clipped += 1
-        units_reduced += stock[idx] - after
-        new_stock[idx] = after
-    df[sam] = _whole_numbers_as_int(new_stock).values
-
-    return {
-        "files": files,  # (file name, products, units)
-        "units_in_files": sum(totals.values()),
-        "matched": matched,
-        "units_reduced": float(units_reduced),
-        "clipped_to_zero": clipped,
-        "not_found": [
-            names[k] for k in remaining
-        ],  # in the file, not in this run's data
-    }
 
 
 def load_transfer_input(location, months=DEFAULT_MONTHS, include_current=True):
@@ -1039,16 +556,6 @@ def parse_args():
         help="Skip the running month (default: it is included)",
     )
     p.add_argument(
-        "--update-cache",
-        action="store_true",
-        help="Fill the cache for ALL locations + online sales, then stop",
-    )
-    p.add_argument(
-        "--rebuild-cache",
-        action="store_true",
-        help="Delete the cache first, then load everything again",
-    )
-    p.add_argument(
         "--out",
         help="Output .xlsx path (default: <Location>_SalesStock_<Month><Day>.xlsx)",
     )
@@ -1057,11 +564,6 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if args.rebuild_cache:
-        clear_cache()
-    if args.update_cache:
-        update_cache(args.months, not args.exclude_current_month)
-        return
     location = choose_location(args.location)
     out_path = args.out or f"{location}_SalesStock_{date.today():%B%d}.xlsx"
 
