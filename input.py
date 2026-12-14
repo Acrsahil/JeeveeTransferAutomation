@@ -22,8 +22,16 @@ this script):
   * python input.py --update-cache   fills the cache for ALL locations + online
   * python input.py --rebuild-cache  throws the cache away and loads again
 
+On-demand products:
+  * load_transfer_input(..., include_on_demand=False) leaves on-demand products out
+  * "on-demand product" = sold on on-demand orders (sale_order.ondemand_ref) and on no
+    regular order; defined by ON_DEMAND_QUERY below
+
+Samakhosi stock download:
+  * export_samakhosi_stock(path)  ->  product_id | product_name | free_to_use_quantity
+
 Used by main.py / logic.py:
-    from input import get_location_names, load_transfer_input
+    from input import get_location_names, load_transfer_input, export_samakhosi_stock
 
 (Import it with "from input import ..." - not "import input" - so the Python
 built-in input() is not shadowed.)
@@ -64,6 +72,10 @@ DEFAULT_MONTHS = 4
 
 # Main warehouse (where transfers are sent from)
 SAM_STOCK_PATTERN = "WH/Stock%"
+
+# On-demand = marked on the sale order (sale_order.ondemand_ref IS NOT NULL).
+# A product counts as an ON-DEMAND PRODUCT when it was sold on on-demand orders and
+# never on a regular order - see ON_DEMAND_QUERY below to change that rule.
 
 # Set True to leave Quickee orders out of the online sales columns
 ONLINE_EXCLUDE_QUICKEE = False
@@ -262,6 +274,42 @@ SELECT
 FROM stock_quant sq
 JOIN stock_location sl ON sl.id = sq.location_id AND sl.usage = 'internal'
 WHERE sq.product_id = ANY(%(ids)s)
+GROUP BY sq.product_id;
+"""
+
+
+# product ids (of %(ids)s) that are ON-DEMAND products: they appear on on-demand
+# orders (ondemand_ref set) and on no regular order. Change the HAVING lines if
+# your rule is different (e.g. drop the second line = "ever sold on-demand").
+ON_DEMAND_QUERY = r"""
+SELECT sol.product_id
+FROM sale_order_line sol
+JOIN sale_order so ON so.id = sol.order_id
+WHERE so.state IN ('sale', 'done')
+  AND sol.product_id = ANY(%(ids)s)
+GROUP BY sol.product_id
+HAVING BOOL_OR(so.ondemand_ref IS NOT NULL)
+   AND NOT BOOL_OR(so.ondemand_ref IS NULL);
+"""
+
+# Every active stockable product - used ONLY by the Samakhosi stock download
+ALL_PRODUCTS_QUERY = r"""
+SELECT pp.id AS product_id
+FROM product_product pp
+JOIN product_template pt ON pt.id = pp.product_tmpl_id
+WHERE pt.type = 'product'
+  AND pp.active = TRUE
+  AND pt.active = TRUE;
+"""
+
+# Free-to-use quantity of EVERY product in the main warehouse (quantity - reserved)
+SAM_STOCK_ALL_QUERY = r"""
+SELECT
+    sq.product_id,
+    SUM(sq.quantity - sq.reserved_quantity) AS free_qty
+FROM stock_quant sq
+JOIN stock_location sl ON sl.id = sq.location_id AND sl.usage = 'internal'
+WHERE sl.complete_name LIKE %(sam_pattern)s
 GROUP BY sq.product_id;
 """
 
@@ -790,10 +838,31 @@ def update_cache(months=DEFAULT_MONTHS, include_current=True, locations=None):
         cc.close()
 
 
-def pull_wide(location, months=DEFAULT_MONTHS, include_current=True):
+def _get_all_product_ids():
+    """Ids of every active stockable product (also the ones with no sales / no stock)."""
+    df = _db(ALL_PRODUCTS_QUERY, None)
+    return sorted({int(i) for i in df["product_id"]})
+
+
+def _get_on_demand_ids(ids):
+    """Set of product ids (out of ids) that are on-demand products."""
+    found = set()
+    ids = [int(i) for i in ids]
+    for k in range(0, len(ids), STOCK_CHUNK):
+        df = _db(
+            ON_DEMAND_QUERY,
+            {"ids": ids[k : k + STOCK_CHUNK]},
+        )
+        found.update(int(i) for i in df["product_id"])
+    return found
+
+
+def pull_wide(location, months=DEFAULT_MONTHS, include_current=True, include_on_demand=True):
     """
     Cached daily sales + live stock -> (wide_df, month_starts).
     Only the days missing from the cache are loaded from the database.
+    Only products with sales in the window are loaded.
+    include_on_demand=False leaves on-demand products out.
     """
     if location not in LOCATIONS:
         raise ValueError(
@@ -821,6 +890,7 @@ def pull_wide(location, months=DEFAULT_MONTHS, include_current=True):
                 ["product_id", "source", "month_start"], as_index=False
             )["qty"].sum()
 
+        # Transfer = only products that had sales in the window (not the whole catalogue)
         if sales.empty:
             return build_wide(pd.DataFrame(), month_starts), month_starts
 
@@ -831,6 +901,9 @@ def pull_wide(location, months=DEFAULT_MONTHS, include_current=True):
 
     sales["product_name"] = sales["product_id"].map(names)
     sales = sales[sales["product_name"].notna()]  # archived / non-stock products
+    if not sales.empty and not include_on_demand:
+        on_demand = _get_on_demand_ids(sorted({int(i) for i in sales["product_id"]}))
+        sales = sales[~sales["product_id"].isin(on_demand)]
     if sales.empty:
         return build_wide(pd.DataFrame(), month_starts), month_starts
 
@@ -996,12 +1069,15 @@ def apply_previous_transfers(transfer_input, paths):
     }
 
 
-def load_transfer_input(location, months=DEFAULT_MONTHS, include_current=True):
+def load_transfer_input(
+    location, months=DEFAULT_MONTHS, include_current=True, include_on_demand=True
+):
     """
     Main entry point for the app: location in -> ready-to-calculate data out.
+    include_on_demand=False leaves on-demand products out of the data.
     Raises ValueError with a readable message when there is nothing to transfer.
     """
-    wide, month_starts = pull_wide(location, months, include_current)
+    wide, month_starts = pull_wide(location, months, include_current, include_on_demand)
     if wide.empty:
         raise ValueError(
             f"No sales found for {location} in the last {months} month(s)."
@@ -1017,6 +1093,74 @@ def load_transfer_input(location, months=DEFAULT_MONTHS, include_current=True):
         )
 
     return TransferInput(data, location, r_cols, o_cols, month_starts, warnings)
+
+
+# ── Samakhosi stock download ───────────────────────────────────────────────
+SAM_EXPORT_COLUMNS = ["product_id", "product_name", "free_to_use_quantity"]
+
+
+def get_samakhosi_stock(include_on_demand=True):
+    """
+    Free-to-use quantity of ALL products in the main warehouse (live; 0 if none).
+    Columns: product_id | product_name | free_to_use_quantity
+    include_on_demand=False leaves on-demand products out.
+    """
+    st = _db(SAM_STOCK_ALL_QUERY, {"sam_pattern": SAM_STOCK_PATTERN})
+    st["product_id"] = st["product_id"].astype(int)
+    st["free_qty"] = pd.to_numeric(st["free_qty"], errors="coerce").fillna(0).astype(float)
+
+    # ALL products; the ones with no stock row in Samakhosi get 0
+    ids = sorted(set(st["product_id"]) | set(_get_all_product_ids()))
+    if not ids:
+        return pd.DataFrame(columns=SAM_EXPORT_COLUMNS)
+    st = pd.DataFrame({"product_id": ids}).merge(
+        st[["product_id", "free_qty"]], on="product_id", how="left"
+    )
+    st["free_qty"] = st["free_qty"].fillna(0.0)
+
+    cc = _cache_connect()
+    try:
+        names = _get_names(cc, ids)
+    finally:
+        cc.close()
+
+    st["product_name"] = st["product_id"].map(names)
+    st = st[st["product_name"].notna()]  # archived / non-stock products
+
+    if not st.empty and not include_on_demand:
+        on_demand = _get_on_demand_ids(st["product_id"].tolist())
+        st = st[~st["product_id"].isin(on_demand)]
+
+    st = st.sort_values("product_name", key=lambda s: s.str.casefold(), kind="stable")
+    return pd.DataFrame(
+        {
+            "product_id": st["product_id"].values,
+            "product_name": st["product_name"].astype(str).values,
+            "free_to_use_quantity": _whole_numbers_as_int(st["free_qty"]).values,
+        }
+    ).reset_index(drop=True)
+
+
+def export_samakhosi_stock(path, include_on_demand=True):
+    """Write the Samakhosi stock to an Excel file. Returns the number of products."""
+    df = get_samakhosi_stock(include_on_demand)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Samakhosi Stock"
+    ws.append(SAM_EXPORT_COLUMNS)
+    for c in range(1, 4):
+        ws.cell(row=1, column=c).font = Font(bold=True)
+
+    for pid, name, qty in df.itertuples(index=False):
+        ws.append([int(pid), ILLEGAL_CHARACTERS_RE.sub("", str(name)), _num(qty)])
+
+    ws.column_dimensions["A"].width = 14
+    ws.column_dimensions["B"].width = 70
+    ws.column_dimensions["C"].width = 24
+    ws.freeze_panes = "A2"
+    wb.save(path)
+    return len(df)
 
 
 # ── Stand-alone check ──────────────────────────────────────────────────────
