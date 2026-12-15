@@ -28,7 +28,8 @@ No Excel uploads: choose the destination location and press Run.
 
 
 
-Run:  python main.py
+Run:  python main.py                       (opens the window)
+      python main.py --noui --action ...   (no window, see cli.py / --help)
 
 
 Deps: pip install -r requirements.txt
@@ -41,7 +42,17 @@ import sys
 import threading
 import time
 from datetime import datetime
-from tkinter import filedialog, messagebox
+
+# ── Headless mode: decided BEFORE any GUI library is imported, so --noui also
+# works on a machine without a display / tkinter. (Arguments are in cli.py)
+if __name__ == "__main__":
+    from cli import parse_args, run_cli
+
+    _ARGS = parse_args()  # wrong arguments stop here with a message (exit code 2)
+    if _ARGS.noui:
+        sys.exit(run_cli(_ARGS))
+
+from tkinter import filedialog, messagebox  # noqa: E402
 
 import customtkinter as ctk
 
