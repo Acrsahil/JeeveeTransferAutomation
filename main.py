@@ -537,7 +537,7 @@ class App(ctk.CTk):
             text_color=C["muted"],
         ).pack(anchor="w", padx=14, pady=(12, 4))
 
-        self.on_demand_var = ctk.BooleanVar(value=True)
+        self.on_demand_var = ctk.BooleanVar(value=False)
 
         ctk.CTkSwitch(
             od_frame,
