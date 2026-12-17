@@ -1,13 +1,14 @@
-# SahilAlgo – Transfer Prediction
+# StockShift – Transfer Calculator
 
-SahilAlgo works out **how much stock to move from the main warehouse (Samakhosi) to each branch**, and also produces the **Quickee transfer** and a **Samakhosi stock download**. Everything is read straight from the Odoo database – no Excel uploads.
+StockShift works out **how much stock to move from the main warehouse (Samakhosi) to each branch**, and also produces the **Quickee transfer** and a **Samakhosi stock download**. Everything is read straight from the Odoo database – no Excel uploads.
 
-You can use it in two ways:
+You can use it in three ways:
 
 | Way | Start with | Good for |
 |---|---|---|
 | **Window (UI)** | `python main.py` | Doing it by hand |
 | **No UI (terminal)** | `python main.py --noui --action ...` | Servers, scheduled jobs, scripts |
+| **From your own Python code** | `from stockshift import StockShift` | Schedulers, other projects, custom jobs |
 
 ---
 
@@ -28,7 +29,9 @@ You can use it in two ways:
 | File | Role |
 |---|---|
 | `main.py` | Starts the program. Window (UI), or hands over to `cli.py` when `--noui` is used. |
-| `cli.py` | The no-UI mode: reads the terminal arguments and runs the chosen action. |
+| `cli.py` | The no-UI mode: reads the terminal arguments and calls `stockshift.py`. |
+| `stockshift.py` | **The module to import** in your own scripts: `StockShift` class with `make_transfer`, `download_stock`, `make_quickee`, … |
+| `schedule_example.py` | Example script that runs the jobs on a schedule (copy and adapt). |
 | `input.py` | Reads sales and stock from the database (with a daily sales cache). Also builds the Samakhosi stock download. |
 | `logic.py` | The transfer calculation and the Excel formatting. |
 | `quickee.py` | The Quickee transfer (query, calculation, Excel, Slack). |
@@ -80,6 +83,16 @@ python main.py --noui --action quickee
 ```
 See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md).
 
+**From your own Python file**
+```python
+from stockshift import StockShift
+
+ss = StockShift(out_dir="output")
+result = ss.make_transfer("Baneshwor", months=4)
+print(result.out_path, result.to_transfer)
+```
+See [docs/PYTHON_API.md](docs/PYTHON_API.md).
+
 ---
 
 ## More documentation
@@ -88,6 +101,7 @@ See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md).
 |---|---|
 | [docs/UI_GUIDE.md](docs/UI_GUIDE.md) | Use the window step by step |
 | [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md) | Run it from the terminal, cron or Task Scheduler |
+| [docs/PYTHON_API.md](docs/PYTHON_API.md) | Call it from your own Python code and schedule it |
 | [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | Understand the numbers: data sources, calculation rules, on-demand rule, cache |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Change locations, defaults and rules |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Fix common problems |
