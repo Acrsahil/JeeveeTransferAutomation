@@ -14,6 +14,8 @@ also runs on a server without a display):
                    --out-dir /data/transfers --no-slack
     python main.py --noui --action stock                       -> Samakhosi stock
     python main.py --noui --action stock --output /data/sam.xlsx --exclude-on-demand
+    python main.py --noui --action quickee                     -> Quickee transfer
+    python main.py --noui --action quickee --months 2 --no-slack --show-report
 
 Exit code: 0 = OK, 1 = error, 2 = wrong arguments.
 """
@@ -38,7 +40,18 @@ _NOUI_ONLY = (
     "output",
     "no_slack",
     "list_locations",
+    "show_report",
 )
+
+# which options each action understands (anything else is refused)
+_ALLOWED = {
+    "transfer": {
+        "to", "months", "exclude_current_month", "exclude_on_demand",
+        "prev_file", "out_dir", "no_slack",
+    },
+    "stock": {"exclude_on_demand", "out_dir", "output"},
+    "quickee": {"months", "out_dir", "no_slack", "show_report"},
+}
 
 
 # ── Arguments ──────────────────────────────────────────────────────────────
@@ -54,16 +67,17 @@ def build_parser():
     )
     p.add_argument(
         "--action",
-        choices=["transfer", "stock"],
+        choices=["transfer", "stock", "quickee"],
         help="transfer = make the transfer sheet (needs --to) | "
-        "stock = download the Samakhosi stock",
+        "stock = download the Samakhosi stock | "
+        "quickee = make the Quickee transfer",
     )
     p.add_argument("--to", metavar="LOCATION", help="destination location (transfer)")
     p.add_argument(
         "--months",
         type=int,
         metavar="N",
-        help="months of sales history (transfer; default = same as the UI)",
+        help="months of sales history (transfer: default = same as the UI; quickee: default 3)",
     )
     p.add_argument(
         "--exclude-current-month",
@@ -95,7 +109,12 @@ def build_parser():
     p.add_argument(
         "--no-slack",
         action="store_true",
-        help="do not send the transfer file to Slack (transfer)",
+        help="do not send the file to Slack (transfer, quickee)",
+    )
+    p.add_argument(
+        "--show-report",
+        action="store_true",
+        help="print the Quickee sheet as a table in the terminal (quickee)",
     )
     p.add_argument(
         "--list-locations",
@@ -124,19 +143,18 @@ def parse_args(argv=None):
         return args
 
     if not args.action:
-        parser.error("--noui needs --action transfer|stock (or --list-locations)")
+        parser.error("--noui needs --action transfer|stock|quickee (or --list-locations)")
 
-    if args.action == "transfer":
-        if not args.to:
-            parser.error("--action transfer needs --to LOCATION")
-        if args.output:
-            parser.error("--output is for --action stock (use --out-dir for transfer)")
-    else:  # stock
-        for flag in ("to", "months", "prev_file", "exclude_current_month", "no_slack"):
-            if getattr(args, flag) not in (None, False):
-                parser.error(
-                    f"--{flag.replace('_', '-')} is for --action transfer, not stock"
-                )
+    if args.action == "transfer" and not args.to:
+        parser.error("--action transfer needs --to LOCATION")
+
+    for flag in _NOUI_ONLY:
+        if flag in ("action", "list_locations") or getattr(args, flag) in (None, False):
+            continue
+        if flag not in _ALLOWED[args.action]:
+            parser.error(
+                f"--{flag.replace('_', '-')} is not used by --action {args.action}"
+            )
 
     if args.months is not None and args.months < 1:
         parser.error("--months must be 1 or more")
@@ -284,6 +302,34 @@ def download_stock(args):
     return 0
 
 
+def make_quickee(args):
+    from quickee import QUICKEE_MONTHS, run_quickee_transfer
+
+    months = args.months if args.months is not None else QUICKEE_MONTHS
+    out_dir = args.out_dir or DEFAULT_OUT_DIR
+
+    _say("━" * 46)
+    _say(f"  Quickee transfer · history {months} month(s)")
+
+    t0 = time.perf_counter()
+    _say(f"[{_stamp()}] Making quickee transfer – START")
+    stats = run_quickee_transfer(
+        months=months,
+        out_dir=out_dir,
+        send_slack=not args.no_slack,
+        log=_say,
+        show_report=args.show_report,
+    )
+    _say(
+        f"[{_stamp()}] Making quickee transfer – DONE "
+        f"in {time.perf_counter() - t0:.2f} s ({stats['rows']} products)"
+    )
+    _say(f"  Products         : {stats['rows']}")
+    _say(f"  Items to transfer: {stats['to_transfer']}")
+    _say("━" * 46)
+    return 0
+
+
 def run_cli(args):
     """Run what the arguments ask for. Returns the process exit code."""
     try:
@@ -296,6 +342,8 @@ def run_cli(args):
 
         if args.action == "transfer":
             return make_transfer(args)
+        if args.action == "quickee":
+            return make_quickee(args)
         return download_stock(args)
 
     except Exception as exc:

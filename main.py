@@ -68,6 +68,7 @@ from input import (
     load_transfer_input,
 )
 from logic import format_output, run_transfer
+from quickee import QUICKEE_MONTHS, run_quickee_transfer
 
 ctk.set_appearance_mode("dark")
 
@@ -595,6 +596,46 @@ class App(ctk.CTk):
             anchor="w",
         ).pack(anchor="w", padx=14, pady=(0, 12))
 
+        # Quickee transfer
+
+        qk_frame = ctk.CTkFrame(
+            cfg,
+            fg_color=C["card2"],
+            corner_radius=10,
+            border_color=C["border2"],
+            border_width=1,
+        )
+
+        qk_frame.grid(row=3, column=0, columnspan=2, pady=(12, 0), sticky="ew")
+
+        ctk.CTkLabel(
+            qk_frame,
+            text="Quickee Transfer",
+            font=(FONT_UI, 10, "bold"),
+            text_color=C["muted"],
+        ).pack(anchor="w", padx=14, pady=(12, 4))
+
+        self.qk_btn = ctk.CTkButton(
+            qk_frame,
+            text="  ⚡  Make Quickee Transfer",
+            height=36,
+            font=(FONT_UI, 12, "bold"),
+            fg_color=C["amber"],
+            hover_color="#d97706",
+            text_color="#1a1200",
+            command=self._quickee_run,
+        )
+
+        self.qk_btn.pack(fill="x", padx=14, pady=(8, 4))
+
+        ctk.CTkLabel(
+            qk_frame,
+            text=f"Quickee orders · last {QUICKEE_MONTHS} months · saved to the output folder and sent to Slack",
+            font=(FONT_UI, 10),
+            text_color=C["muted"],
+            anchor="w",
+        ).pack(anchor="w", padx=14, pady=(0, 12))
+
         # Previous transfer file(s) — reduce Samakhosi stock
 
         prev_frame = ctk.CTkFrame(
@@ -605,7 +646,7 @@ class App(ctk.CTk):
             border_width=1,
         )
 
-        prev_frame.grid(row=3, column=0, columnspan=2, pady=(12, 0), sticky="ew")
+        prev_frame.grid(row=4, column=0, columnspan=2, pady=(12, 0), sticky="ew")
 
         ctk.CTkLabel(
             prev_frame,
@@ -673,7 +714,7 @@ class App(ctk.CTk):
             border_width=1,
         )
 
-        out_frame.grid(row=4, column=0, columnspan=2, pady=(12, 0), sticky="ew")
+        out_frame.grid(row=5, column=0, columnspan=2, pady=(12, 0), sticky="ew")
 
         ctk.CTkLabel(
             out_frame,
@@ -929,6 +970,62 @@ class App(ctk.CTk):
             self.after(0, self._log, f"✗  ERROR: {exc}")
 
             self.after(0, self._download_done, False)
+
+            self.after(0, messagebox.showerror, "Error", str(exc))
+
+    # ── Quickee transfer ──────────────────────────────────────────────────
+
+    def _quickee_run(self):
+        self.qk_btn.configure(state="disabled", text="  Working…")
+
+        self._set_status("Making quickee transfer…", C["amber"])
+
+        out_dir = self.out_var.get().strip() or DEFAULT_OUT_DIR
+
+        threading.Thread(target=self._quickee_worker, args=(out_dir,), daemon=True).start()
+
+    def _quickee_done(self, ok: bool):
+        self.qk_btn.configure(state="normal", text="  ⚡  Make Quickee Transfer")
+
+        self._set_status("Done ✓" if ok else "Error ✗", C["green"] if ok else C["red"])
+
+    def _quickee_worker(self, out_dir: str):
+        try:
+            self.after(0, self._log, "━" * 46)
+
+            self.after(0, self._log, f"  Quickee transfer · history {QUICKEE_MONTHS} month(s)")
+
+            t0 = time.perf_counter()
+
+            stats = run_quickee_transfer(
+                months=QUICKEE_MONTHS,
+                out_dir=out_dir,
+                send_slack=True,
+                log=lambda text: self.after(0, self._log, text),
+            )
+
+            self.after(
+                0,
+                self._log,
+                f"  Quickee transfer made in {time.perf_counter() - t0:.2f} s",
+            )
+
+            self.after(0, self._log, "━" * 46)
+
+            self.after(0, self._quickee_done, True)
+
+            self.after(
+                0,
+                messagebox.showinfo,
+                "Done ✓",
+                f"Quickee transfer saved!\n\n{stats['rows']} product(s), "
+                f"{stats['to_transfer']} to transfer\n{stats['out_path']}",
+            )
+
+        except Exception as exc:
+            self.after(0, self._log, f"✗  ERROR: {exc}")
+
+            self.after(0, self._quickee_done, False)
 
             self.after(0, messagebox.showerror, "Error", str(exc))
 
