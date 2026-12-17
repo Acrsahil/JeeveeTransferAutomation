@@ -327,7 +327,8 @@ def run_quickee_transfer(
         print_report(wide)
 
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"QuikeeTransferOut_{datetime.now():%Y%m%d_%H%M}.xlsx")
+    print(datetime.now().date)
+    out_path = os.path.join(out_dir, f"QuikeeTransfer_{datetime.now():%Y%m%d_%H%M}.xlsx")
     wide.to_excel(out_path, index=False)
 
     t_cols = ["T_kap", "T_sam", "T_baf", "T_pur"]
