@@ -1,4 +1,4 @@
-# StockShift – Transfer Calculator
+# SahilAlgo – Transfer Prediction
 
 StockShift works out **how much stock to move from the main warehouse (Samakhosi) to each branch**, and also produces the **Quickee transfer** and a **Samakhosi stock download**. Everything is read straight from the Odoo database – no Excel uploads.
 
