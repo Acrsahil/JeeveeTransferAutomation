@@ -1,5 +1,4 @@
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime from zoneinfo import ZoneInfo
 
 
 def create_file_name(first_name):
