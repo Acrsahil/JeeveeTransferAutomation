@@ -18,7 +18,7 @@ schedule = {
 
 def run_transfer(hour,minute,location):
     ss = StockShift(out_dir="output", send_slack=True)
-    if hour == '15': #and minute > '25':
+    if hour == '17': #and minute > '25':
         try:
             ss.update_cache()
             if location == "Quickee":                      
