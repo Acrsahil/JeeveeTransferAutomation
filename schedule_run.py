@@ -8,17 +8,17 @@ nepal_time = datetime.now(ZoneInfo("Asia/Kathmandu"))
 log = logging.getLogger("stockshift")
 
 schedule = {
-    "sunday": "Baneshwor",
-    "monday": "Labim",
-    "tuesday": "Chitwan",
-    "wednesday": "Pokhara",
-    "friday": "Quickee",
+    "saturday":"Baneshwor",
+    "sunday": "Labim",
+    "monday": "Chitwan",
+    "tuesday": "Pokhara",
+    "thursday": "Quickee",
 }
 
 
 def run_transfer(hour, minute, location):
     ss = StockShift(out_dir="output", send_slack=True)
-    if hour >= "17":  # and minute > '25':
+    if hour >= "20":  # and minute > '25':
         try:
             # ss.update_cache()
             if location == "Quickee":
@@ -30,7 +30,7 @@ def run_transfer(hour, minute, location):
             log.exception("transfer for %s failed", location)
     else:
         print(
-            f"Not running: it is {hour}:{minute} in Nepal, the job runs only at hour 15"
+            f"Not running: it is {hour}:{minute} in Nepal, the job runs only at hour 20"
         )
 
 
